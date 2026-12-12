@@ -6,7 +6,7 @@ adversarial reviewer), plus the helper scripts they share.
 
 | Skill | What it does |
 |---|---|
-| [`implementation-loop`](implementation-loop/SKILL.md) | Builds a non-trivial change end-to-end: plan → codex sanity pass on the plan (money-path / schema / cross-repo work only) → implement via reviewed subagents → convergence-managed codex review ladder over the diff → final report. Fully autonomous, multi-repo aware. |
+| [`implementation-loop`](implementation-loop/SKILL.md) | Plans and builds a change across one or more repositories, checks high-risk contracts when applicable, then reviews the diff with Codex and fixes confirmed issues. |
 | [`review-loop`](review-loop/SKILL.md) | Just the review machinery: takes the changes already made in the current session and hardens them through the same convergence-managed codex ladder, fixing valid findings and ledgering dismissals. |
 
 Both skills came out of long real-world campaigns. The design lessons baked in:
@@ -14,8 +14,8 @@ Both skills came out of long real-world campaigns. The design lessons baked in:
 - **Convergence management.** An unmanaged per-finding review loop once ran 76
   rounds. Per-finding rounds surface new bug *classes* early, then degrade into
   one-more-site repeats. So the ladder stops as soon as two consecutive rounds
-  teach no new class, a parallel "discipline sweep" closes every known class
-  wholesale, and capped verification rounds prove closure.
+  teach no new class, a sweep checks analogous sites, and capped
+  verification rounds check the fixes.
 - **A dismissed/residual ledger.** An adversarial reviewer can re-derive
   residual race windows forever; feeding every dismissal (with a written
   reason) back into every prompt is what makes "clean" reachable at all.
@@ -27,8 +27,8 @@ Both skills came out of long real-world campaigns. The design lessons baked in:
 - **The orchestrator reads answers, not transcripts.** A codex round's session
   stream is easily 2 MB (every shell call echoed) while its verdict is 3 KB.
   The helper has codex write the final answer to its own file, constrained
-  to a JSON schema (`{"findings": [...]}`, empty = clean), so convergence is a mechanical check
-  and no round costs the orchestrator a megabyte of context.
+  to a JSON schema (`{"findings": [...]}`). The orchestrator checks for
+  incomplete reviews before evaluating the findings.
 
 ## Prerequisites
 
@@ -51,11 +51,11 @@ mkdir -p ~/.claude/agents && cp agents/loop-worker.md ~/.claude/agents/
 ```
 
 Install **both** skill directories: `review-loop` reuses `implementation-loop`'s
-scripts and schema rather than shipping copies. `agents/loop-worker.md` is the
-subagent both skills dispatch for implementation, fixes and audits (Opus 5.5
-at high effort); without it they fall back to `general-purpose` on `opus`. The SKILL.md files reference
-them at `~/.claude/skills/implementation-loop/`; if you install elsewhere,
-update those paths.
+[shared review procedure](implementation-loop/rounds.md), scripts and schema.
+Update both directories together. Both skills can work directly or delegate
+independent tasks to `loop-worker` (Opus 5.5 at high effort). Without that
+agent they can use `general-purpose` on `opus`. If you install elsewhere,
+update the paths under `~/.claude/skills/implementation-loop/`.
 
 Sanity-check the helper once (the answer lands next to the prompt):
 
@@ -71,8 +71,7 @@ Open a Claude Code session in the repo you are working on and type one of
 the slash commands. Arguments are free-form prose — the model reads them, so
 plain English works alongside the named knobs.
 
-**Build something new** — plan, codex-check the plan, implement, review
-until clean, report:
+**Build something new** with planning, implementation and bounded review.
 
 ```text
 /implementation-loop add rate limiting to the webhook endpoints, config-driven
@@ -95,20 +94,19 @@ committed during the conversation):
 | `low` / `medium` / `high` | first word of the arguments | Intensity profile, default `high` — see below |
 | `SUBAGENT_MODEL=<alias>` | in the arguments | Model override for implementation / fix / audit subagents: an `Agent` tool alias (`opus`, `sonnet`, `haiku`, `fable`), not a full model ID (default: the `loop-worker` agent, Opus 5.5 at high effort) |
 | `CODEX_MODEL=<id>` | shell env before starting Claude Code | Reviewer model (default `gpt-6.2-sol`) |
-| `CODEX_TIMEOUT=<seconds>` | shell env | Per-round cap (default 3600) |
+| `CODEX_TIMEOUT=<seconds>` | shell env | Per-call limit enforced by the helper and shown to Codex at launch (default 3600) |
 | `CODEX_SERVICE_TIER=<tier>` | shell env | Codex service tier: `fast`, `flex` or `default` (unset: your codex config) |
 | `CODEX_EXTRA_ARGS="..."` | shell env | Extra `codex exec` flags, allowlisted: `--ephemeral`, `--ignore-user-config`, `--strict-config`, `--json`, `--color=<always\|never\|auto>` |
 
-**What happens.** Both skills run fully autonomously — no approval gates, no
-questions — and narrate progress through the task list. Each codex round
+**What happens.** Both skills work autonomously within your permissions
+and keep required approvals. Each Codex round
 reads your repos from disk under codex's read-only sandbox and returns a JSON
 findings list; the orchestrating model verifies every finding against the
 code before fixing it or writing a dismissal reason into a ledger that is fed
 back into the next round. The run ends with one report: what changed per
 repo, rounds per tier, every finding fixed, every finding dismissed with its
 reason, and test/lint results. Changes are left **uncommitted** unless you
-asked for commits (`review-loop` matches whatever commit style the session
-already used). Per-round transcripts, answers, diffs, prompts and the ledger
+asked for commits. Per-round transcripts, answers, diffs, prompts and the ledger
 land in a scratch directory (`iloop-*` / `rloop-*` under your system temp
 dir — `/tmp` on Linux, `$TMPDIR` on macOS) the report points at.
 
@@ -123,11 +121,20 @@ dir — `/tmp` on Linux, `$TMPDIR` on macOS) the report points at.
 \* Skipped only when the whole review ladder produced zero valid findings
 (nothing to generalize).
 
-A profile scales the **ceremony**, never the models. That is deliberate: a
-cheaper reviewer produces noisier findings that waste orchestrator judgment,
-and cheaper implementers buy extra review rounds, so swapping models is a
-false economy. Models change only through `CODEX_MODEL` and `SUBAGENT_MODEL`.
-`implementation-loop low` also skips the plan sanity pass.
+Profiles change review depth. Model overrides are independent.
+`implementation-loop low` skips the plan check. A final empty round can
+count as verification when the effort matches, the inputs are unchanged
+and no sweep ran. A round containing only duplicates still needs verification.
+
+Both skills report unrelated failures reproduced on the baseline separately
+from passing checks. Blocked required checks and unexplained failures
+prevent a clean result. In the skill prompts, a reviewer that cannot finish
+reports a blocker at location `review-incomplete`. The orchestrator treats
+this as a failed attempt and retries once, just as for a timeout.
+You can specify an overall time or round budget in your request. Claude
+tracks it across the loop, counting retries against your budget. Failed
+attempts do not advance the review ladder. The helper enforces the per-call
+limit only.
 
 ### Using the helpers directly
 
@@ -164,7 +171,7 @@ fi
   as JSON constrained by `implementation-loop/findings.schema.json`
   (`{"findings":[{severity, location, problem, fix}]}`) through codex's
   `--output-schema`. **Check the exit code first:** non-zero (auth, network,
-  timeout = 124, bad arguments) means no review happened and the answer
+  timeout = 124, bad arguments) means the call failed and the answer
   file is removed — never read an answer without a zero exit. `CODEX_OUTPUT_SCHEMA`
   swaps the schema or, as `none`, gives free text — for direct use only; the
   skills pin the bundled schema. The sandbox mode is hardcoded to read-only,

@@ -20,7 +20,7 @@
 # Usage:
 #   codex-review.sh <prompt-file> [effort] [repo ...]
 #
-#   <prompt-file>  Path to the review prompt (markdown), piped to codex on stdin.
+#   <prompt-file>  Path to the review prompt (markdown), sent on stdin with a time-limit notice.
 #   [effort]       codex reasoning effort: xhigh (default) | high | medium | low | max.
 #                  Optional even when repos follow: a non-effort second
 #                  argument is treated as the first repo. A repo whose path is
@@ -43,8 +43,8 @@
 #                     codex's FINAL ANSWER only, written via `-o`. This is
 #                     the file a caller reads. It is JSON matching
 #                     $CODEX_OUTPUT_SCHEMA (default: the colocated
-#                     findings.schema.json — `{"findings":[...]}`, empty
-#                     array = clean). Default path: <prompt-file>.answer.json
+#                     findings.schema.json — `{"findings":[...]}`).
+#                     Default path: <prompt-file>.answer.json
 #                     — pass a per-round path so rounds don't overwrite.
 #
 # Env overrides:
@@ -69,8 +69,8 @@
 # Exit code is codex's (non-zero only on execution/auth/network/timeout
 # errors, NOT on "found issues" — findings are normal successful output).
 # On ANY failure — preflight, codex non-zero, signal, or codex exiting 0
-# without an answer — the answer file is REMOVED. So: a present, non-empty
-# answer file always means a review happened.
+# without an answer — the answer file is REMOVED. A zero exit means codex
+# returned an answer. The caller checks it for incomplete review coverage.
 set -euo pipefail
 # CDPATH would make a relative `cd` land in another tree, and print that
 # path into captured output.
@@ -100,8 +100,7 @@ abspath() {
   echo "$d/$(basename -- "$1")"
 }
 
-# THE ANSWER-FILE INVARIANT: a present, non-empty answer file means a review
-# happened. So the file is claimed and cleared FIRST — before any fallible
+# Claim and clear the answer file FIRST — before any fallible
 # preflight, including the prompt and schema checks — and a trap removes it on
 # every exit path; the trap is disarmed only after a successful run wrote a
 # non-empty answer. The only exits that leave the path alone are the ones that
@@ -191,6 +190,16 @@ case "${CODEX_SERVICE_TIER:-}" in
   *) die "CODEX_SERVICE_TIER must be fast|flex|default (got: $CODEX_SERVICE_TIER)" ;;
 esac
 
+# Tell the reviewer the same limit that timeout enforces. Assemble stdin
+# before launch so a read error cannot turn a partial prompt into a review.
+# Keep the caller's prompt unchanged across rounds.
+review_input="$(mktemp "${TMPDIR:-/tmp}/codex-review.XXXXXXXX")"
+trap 'rm -f "$review_input" "$ANSWER_ABS"' EXIT
+cat "$PROMPT_ABS" > "$review_input"
+started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+printf '\n\nReview limit: %s seconds from launch at %s. Allow time to submit your answer.\n' \
+  "$TIMEOUT" "$started" >> "$review_input"
+
 # Not exec'd: the EXIT trap must still run after codex returns. Backgrounded
 # and waited on so INT/TERM interrupt the wait (see on_signal).
 rc=0
@@ -203,7 +212,7 @@ rc=0
   ${TIER_ARGS[@]+"${TIER_ARGS[@]}"} \
   -o "$ANSWER_ABS" \
   ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-  - < "$PROMPT_ABS" &
+  - < "$review_input" &
 CHILD=$!
 wait "$CHILD" || rc=$?
 CHILD=""
@@ -212,4 +221,5 @@ if (( rc != 0 )); then
   exit "$rc"   # EXIT trap removes the answer file
 fi
 [[ -s "$ANSWER_ABS" ]] || die "codex exited 0 but wrote no final answer (answer file removed): $ANSWER_ABS"
+rm -f "$review_input"
 trap - EXIT    # success: keep the answer
